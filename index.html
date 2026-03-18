@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Ultimate AR Gesture Physics</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/cannon.js/0.6.2/cannon.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/dat-gui/0.7.7/dat.gui.min.js"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: sans-serif; }
+        #bgVideo { position: absolute; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); z-index: 1; }
+        canvas { position: absolute; top: 0; left: 0; z-index: 2; }
+        #ui-hint { position: absolute; bottom: 20px; width: 100%; text-align: center; color: #fff; z-index: 10; pointer-events: none; text-shadow: 2px 2px 4px #000; }
+    </style>
+</head>
+<body>
+    <div id="ui-hint">捏合手指 = 擸住 | 揮手 = 推走 | 大力抌 = 棒球尾巴</div>
+    <video id="bgVideo" autoplay playsinline></video>
+
+    <script>
+        const videoElement = document.getElementById('bgVideo');
+        
+        // --- 1. 物理與 3D 基礎設定 ---
+        const world = new CANNON.World();
+        world.gravity.set(0, -9.8, 0);
+        world.broadphase = new CANNON.NaiveBroadphase();
+        world.solver.iterations = 10;
+
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        document.body.appendChild(renderer.domElement);
+
+        const light = new THREE.SpotLight(0xffffff, 1.5);
+        light.position.set(0, 10, 10);
+        light.castShadow = true;
+        scene.add(light);
+        scene.add(new THREE.AmbientLight(0xffffff, 0.4));
+
+        // --- 2. 粒子尾巴 (Baseball Trail) ---
+        const particleCount = 50;
+        const particles = new THREE.BufferGeometry();
+        const pPositions = new Float32Array(particleCount * 3);
+        particles.setAttribute('position', new THREE.BufferAttribute(pPositions, 3));
+        const pMaterial = new THREE.PointsMaterial({ color: 0xffaa00, size: 0.1, transparent: true, opacity: 0.8 });
+        const trailPoints = new THREE.Points(particles, pMaterial);
+        scene.add(trailPoints);
+        let trailIndex = 0;
+
+        // --- 3. 參數控制與形狀切換 ---
+        const params = {
+            shape: 'Box',
+            color: '#00ffcc',
+            mass: 2,
+            gravity: -9.8,
+            trail: true,
+            reset: () => resetObject()
+        };
+
+        let mesh, body;
+        const gui = new dat.GUI();
+        
+        function createObject(type) {
+            if(mesh) { scene.remove(mesh); world.remove(body); }
+            
+            let geo, shape;
+            const mat = new THREE.MeshStandardMaterial({ color: params.color, metalness: 0.3, roughness: 0.4 });
+            
+            switch(type) {
+                case 'Sphere': 
+                    geo = new THREE.SphereGeometry(0.6, 32, 32); 
+                    shape = new CANNON.Sphere(0.6); break;
+                case 'Cylinder': 
+                    geo = new THREE.CylinderGeometry(0.5, 0.5, 1.2, 20); 
+                    shape = new CANNON.Cylinder(0.5, 0.5, 1.2, 20); break;
+                case 'Torus': 
+                    geo = new THREE.TorusGeometry(0.5, 0.2, 16, 100); 
+                    shape = new CANNON.Sphere(0.7); break; // 簡化碰撞
+                case 'Cone':
+                    geo = new THREE.ConeGeometry(0.6, 1.2, 20);
+                    shape = new CANNON.Cylinder(0.01, 0.6, 1.2, 20); break;
+                default: // Box
+                    geo = new THREE.BoxGeometry(1, 1, 1); 
+                    shape = new CANNON.Box(new CANNON.Vec3(0.5, 0.5, 0.5));
+            }
+
+            mesh = new THREE.Mesh(geo, mat);
+            mesh.castShadow = true;
+            scene.add(mesh);
+
+            body = new CANNON.Body({ mass: params.mass, shape: shape });
+            body.position.set(0, 2, 0);
+            body.restitution = 0.6; // 增加彈性
+            world.addBody(body);
+        }
+
+        createObject('Box');
+        gui.add(params, 'shape', ['Box', 'Sphere', 'Cylinder', 'Torus', 'Cone']).onChange(createObject);
+        gui.addColor(params, 'color').onChange(v => mesh.material.color.set(v));
+        gui.add(params, 'mass', 0.1, 10).onChange(v => body.mass = v);
+        gui.add(params, 'gravity', -20, 0).onChange(v => world.gravity.set(0, v, 0));
+        gui.add(params, 'trail').name('棒球尾巴');
+        gui.add(params, 'reset').name('重置物件');
+
+        // 地面
+        const groundBody = new CANNON.Body({ mass: 0, shape: new CANNON.Plane() });
+        groundBody.quaternion.setFromAxisAngle(new CANNON.Vec3(1,0,0), -Math.PI/2);
+        groundBody.position.y = -4;
+        world.addBody(groundBody);
+        const groundMesh = new THREE.Mesh(new THREE.PlaneGeometry(30,30), new THREE.ShadowMaterial({opacity: 0.3}));
+        groundMesh.rotation.x = -Math.PI/2; groundMesh.position.y = -4;
+        groundMesh.receiveShadow = true; scene.add(groundMesh);
+
+        // --- 4. 手部物理：加大碰撞球 (Kinect 模式) ---
+        const handBodies = [
+            new CANNON.Body({ mass: 0, shape: new CANNON.Sphere(0.8) }),
+            new CANNON.Body({ mass: 0, shape: new CANNON.Sphere(0.8) })
+        ];
+        handBodies.forEach(b => world.addBody(b));
+
+        // --- 5. MediaPipe 互動邏輯 ---
+        let lastHandPos = [new THREE.Vector3(), new THREE.Vector3()];
+        let handVelocity = [new THREE.Vector3(), new THREE.Vector3()];
+        let isGrabbing = [false, false];
+
+        const hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
+        hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.7 });
+
+        hands.onResults((results) => {
+            handBodies.forEach(b => b.position.set(100, 100, 100)); // 先移走
+            
+            if (results.multiHandLandmarks) {
+                results.multiHandLandmarks.forEach((landmarks, i) => {
+                    // 將 MediaPipe 坐標映射到 3D 空間
+                    const currentPos = new THREE.Vector3((0.5 - landmarks[8].x) * 16, (0.5 - landmarks[8].y) * 10, 0);
+                    handBodies[i].position.copy(currentPos);
+
+                    // 計算手部速度 v = Δp / Δt
+                    handVelocity[i].subVectors(currentPos, lastHandPos[i]);
+                    lastHandPos[i].copy(currentPos);
+
+                    // 抓取判定：手指公 (4) 同食指 (8) 嘅距離
+                    const d = Math.hypot(landmarks[4].x - landmarks[8].x, landmarks[4].y - landmarks[8].y);
+                    if (d < 0.06) {
+                        isGrabbing[i] = true;
+                        body.position.copy(currentPos);
+                        body.velocity.set(0, 0, 0);
+                        body.angularVelocity.set(0, 0, 0);
+                    } else if (isGrabbing[i]) {
+                        // 放手瞬間，繼承手部速度 (抌飛)
+                        isGrabbing[i] = false;
+                        body.velocity.set(handVelocity[i].x * 50, handVelocity[i].y * 50, -5);
+                    }
+                });
+            }
+        });
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({ image: videoElement }); },
+            width: 1280, height: 720
+        });
+        cameraUtils.start();
+        camera.position.z = 10;
+
+        // --- 6. 渲染循環 ---
+        function animate() {
+            requestAnimationFrame(animate);
+            world.step(1/60);
+            
+            mesh.position.copy(body.position);
+            mesh.quaternion.copy(body.quaternion);
+
+            // 更新尾巴效果
+            if (params.trail && body.velocity.length() > 5) {
+                pPositions[trailIndex * 3] = body.position.x;
+                pPositions[trailIndex * 3 + 1] = body.position.y;
+                pPositions[trailIndex * 3 + 2] = body.position.z;
+                trailIndex = (trailIndex + 1) % particleCount;
+                particles.attributes.position.needsUpdate = true;
+                trailPoints.visible = true;
+            } else {
+                trailPoints.visible = false;
+            }
+
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        function resetObject() {
+            body.position.set(0, 5, 0);
+            body.velocity.set(0, 0, 0);
+            body.angularVelocity.set(0, 0, 0);
+        }
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
